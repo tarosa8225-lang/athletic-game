@@ -1,0 +1,429 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Athletic Runner</title>
+  <style>
+    html, body { height: 100%; margin: 0; background:#0b1020; color:#e8eefc; font-family: system-ui, -apple-system, Segoe UI, Roboto, "Noto Sans JP", sans-serif; }
+    .wrap { display:flex; flex-direction:column; height:100%; }
+    header { display:flex; gap:12px; align-items:center; padding:10px 14px; border-bottom:1px solid rgba(255,255,255,.08); }
+    header .pill { padding:6px 10px; background:rgba(255,255,255,.08); border-radius:999px; font-size:12px; }
+    header b { font-size:14px; }
+    #c { width: 100%; height: calc(100% - 52px); display:block; }
+    .hint { opacity:.85 }
+    a { color:#9ad; }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <b>ATHLETIC RUNNER</b>
+    <span class="pill hint">移動: A/D or ←/→　ジャンプ: Space/W/↑　リスタート: R</span>
+    <span class="pill" id="hud">Time 0.00 | Death 0</span>
+  </header>
+  <canvas id="c"></canvas>
+</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById("c");
+  const ctx = canvas.getContext("2d");
+  const hud = document.getElementById("hud");
+
+  const DPR = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+  function resize(){
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    canvas.width = Math.floor(w * DPR);
+    canvas.height = Math.floor(h * DPR);
+    ctx.setTransform(DPR,0,0,DPR,0,0);
+  }
+  window.addEventListener("resize", resize);
+  resize();
+
+  // --- Input
+  const keys = new Set();
+  window.addEventListener("keydown", (e) => {
+    if (["ArrowUp","ArrowDown","ArrowLeft","ArrowRight","Space"].includes(e.code)) e.preventDefault();
+    keys.add(e.code);
+    if (e.code === "KeyR") reset(true);
+  });
+  window.addEventListener("keyup", (e) => keys.delete(e.code));
+
+  // --- World
+  const G = 1800;         // gravity
+  const MOVE = 520;       // ground accel
+  const AIR = 340;        // air accel
+  const MAXVX = 420;
+  const JUMP = 720;
+  const FRICTION = 0.86;
+
+  const world = {
+    w: 4200,
+    h: 1200,
+    spawn: {x: 120, y: 860},
+    goal: {x: 3980, y: 420, w: 90, h: 140}
+  };
+
+  // Rect helpers
+  const rect = (x,y,w,h) => ({x,y,w,h});
+  const aabb = (a,b) =>
+    a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+
+  const solids = [
+    // ground + platforms
+    rect(0, 980, 900, 220),
+    rect(980, 1040, 520, 160),
+    rect(1560, 920, 420, 280),
+    rect(2080, 860, 240, 340),
+    rect(2380, 820, 240, 380),
+    rect(2700, 760, 260, 440),
+    rect(3060, 820, 460, 380),
+    rect(3560, 720, 520, 480),
+
+    // tiny steps
+    rect(1060, 980, 80, 60),
+    rect(1180, 940, 80, 100),
+    rect(1300, 900, 80, 140),
+
+    // vertical pillars
+    rect(1880, 820, 60, 100),
+    rect(1960, 760, 60, 160),
+
+    // ledges
+    rect(2860, 650, 160, 22),
+    rect(3200, 700, 160, 22),
+    rect(3400, 620, 160, 22),
+    rect(3660, 560, 180, 22),
+  ];
+
+  const spikes = [
+    rect(860, 960, 120, 20),
+    rect(1500, 1020, 100, 20),
+    rect(1980, 840, 100, 20),
+    rect(2320, 840, 60, 20),
+    rect(2620, 740, 80, 20),
+    rect(2960, 960, 100, 20),
+    rect(3500, 700, 60, 20),
+  ];
+
+  const movingPlatforms = [
+    { base: rect(2140, 720, 140, 20), axis:"y", amp: 120, spd: 1.1, t: 0 },
+    { base: rect(3120, 560, 160, 20), axis:"x", amp: 180, spd: 0.9,  t: 1.3 },
+  ];
+
+  const checkpoints = [
+    {r: rect(520, 900, 30, 80), hit:false, spawn:{x:540,y:860}},
+    {r: rect(1700, 840, 30, 80), hit:false, spawn:{x:1720,y:800}},
+    {r: rect(2860, 600, 30, 80), hit:false, spawn:{x:2880,y:560}},
+    {r: rect(3660, 510, 30, 80), hit:false, spawn:{x:3680,y:470}},
+  ];
+
+  const player = {
+    x: world.spawn.x, y: world.spawn.y,
+    w: 34, h: 46,
+    vx: 0, vy: 0,
+    onGround: false,
+    canJump: true,
+  };
+
+  let camX = 0, camY = 0;
+  let deaths = 0;
+  let startTime = performance.now();
+  let finished = false;
+  let finishTime = 0;
+
+  function reset(keepDeaths=false){
+    player.x = world.spawn.x; player.y = world.spawn.y;
+    player.vx = 0; player.vy = 0;
+    player.onGround = false; player.canJump = true;
+    camX = 0; camY = 0;
+    finished = false;
+    startTime = performance.now();
+    if (!keepDeaths) deaths = 0;
+    checkpoints.forEach(c => c.hit = false);
+  }
+
+  function respawn(){
+    // last checkpoint
+    let s = world.spawn;
+    for (const c of checkpoints) if (c.hit) s = c.spawn;
+    player.x = s.x; player.y = s.y;
+    player.vx = 0; player.vy = 0;
+    player.onGround = false;
+    finished = false;
+    startTime = performance.now();
+  }
+
+  // Collision resolution with rectangles
+  function resolveSolids(px, py){
+    // returns corrected position and flags
+    let x = px, y = py;
+    let onGround = false;
+    const pRect = () => rect(x, y, player.w, player.h);
+
+    // X axis
+    for (const s of solids) {
+      if (!aabb(pRect(), s)) continue;
+      if (player.vx > 0) x = s.x - player.w;
+      else if (player.vx < 0) x = s.x + s.w;
+    }
+    // moving platforms as solids too
+    for (const mp of movingPlatforms) {
+      const s = mp.r;
+      if (!aabb(pRect(), s)) continue;
+      if (player.vx > 0) x = s.x - player.w;
+      else if (player.vx < 0) x = s.x + s.w;
+    }
+
+    // Y axis
+    for (const s of solids) {
+      if (!aabb(pRect(), s)) continue;
+      if (player.vy > 0) { y = s.y - player.h; onGround = true; }
+      else if (player.vy < 0) { y = s.y + s.h; }
+    }
+    for (const mp of movingPlatforms) {
+      const s = mp.r;
+      if (!aabb(pRect(), s)) continue;
+      if (player.vy > 0) { y = s.y - player.h; onGround = true; }
+      else if (player.vy < 0) { y = s.y + s.h; }
+    }
+
+    return {x, y, onGround};
+  }
+
+  // update moving platforms and create .r + .prev
+  function updateMovingPlatforms(dt){
+    for (const mp of movingPlatforms){
+      mp.prev = mp.r ? {...mp.r} : {...mp.base};
+      mp.t += dt * mp.spd;
+      const s = {...mp.base};
+      if (mp.axis === "y") s.y += Math.sin(mp.t) * mp.amp;
+      else s.x += Math.sin(mp.t) * mp.amp;
+      mp.r = s;
+    }
+  }
+
+  function isJumpPressed(){
+    return keys.has("Space") || keys.has("KeyW") || keys.has("ArrowUp");
+  }
+  function leftHeld(){ return keys.has("KeyA") || keys.has("ArrowLeft"); }
+  function rightHeld(){ return keys.has("KeyD") || keys.has("ArrowRight"); }
+
+  // delta time
+  let last = performance.now();
+
+  function tick(now){
+    const dt = Math.min(0.033, (now - last) / 1000);
+    last = now;
+
+    // world sim
+    updateMovingPlatforms(dt);
+
+    if (!finished){
+      // movement
+      const accel = player.onGround ? MOVE : AIR;
+      if (leftHeld()) player.vx -= accel * dt;
+      if (rightHeld()) player.vx += accel * dt;
+      player.vx = Math.max(-MAXVX, Math.min(MAXVX, player.vx));
+
+      // friction
+      if (player.onGround && !leftHeld() && !rightHeld()) player.vx *= FRICTION;
+
+      // jump (edge trigger)
+      const jp = isJumpPressed();
+      if (jp && player.onGround && player.canJump){
+        player.vy = -JUMP;
+        player.onGround = false;
+        player.canJump = false;
+      }
+      if (!jp) player.canJump = true;
+
+      // gravity
+      player.vy += G * dt;
+      player.vy = Math.min(player.vy, 1800);
+
+      // integrate
+      let nx = player.x + player.vx * dt;
+      let ny = player.y + player.vy * dt;
+
+      // resolve collisions
+      const before = {x: player.x, y: player.y};
+      const res = resolveSolids(nx, ny);
+      player.x = res.x; player.y = res.y;
+      // if collided vertically, stop vertical velocity
+      if (player.y !== ny) player.vy = 0;
+      // if collided horizontally, stop horizontal velocity
+      if (player.x !== nx) player.vx = 0;
+      player.onGround = res.onGround;
+
+      // ride moving platforms if standing on them
+      if (player.onGround){
+        const p = rect(player.x, player.y, player.w, player.h);
+        for (const mp of movingPlatforms){
+          const s = mp.r, prev = mp.prev;
+          // if player's feet on platform top (approx)
+          const feet = rect(p.x, p.y + p.h - 2, p.w, 4);
+          const topBand = rect(s.x, s.y - 2, s.w, 6);
+          if (aabb(feet, topBand)){
+            const dx = s.x - prev.x;
+            const dy = s.y - prev.y;
+            player.x += dx;
+            player.y += dy;
+          }
+        }
+      }
+
+      // checkpoints
+      const pR = rect(player.x, player.y, player.w, player.h);
+      for (const c of checkpoints){
+        if (!c.hit && aabb(pR, c.r)) c.hit = true;
+      }
+
+      // spikes / fall
+      for (const sp of spikes){
+        if (aabb(pR, sp)){
+          deaths++;
+          respawn();
+          break;
+        }
+      }
+      if (player.y > world.h + 200){
+        deaths++;
+        respawn();
+      }
+
+      // goal
+      if (aabb(pR, world.goal)){
+        finished = true;
+        finishTime = (now - startTime) / 1000;
+      }
+    }
+
+    // camera follow
+    const viewW = canvas.clientWidth, viewH = canvas.clientHeight;
+    camX = Math.max(0, Math.min(world.w - viewW, player.x - viewW * 0.45));
+    camY = Math.max(0, Math.min(world.h - viewH, player.y - viewH * 0.55));
+
+    // render
+    draw();
+
+    // hud
+    const t = finished ? finishTime : (now - startTime) / 1000;
+    hud.textContent = `Time ${t.toFixed(2)} | Death ${deaths}` + (finished ? "  ✅ CLEAR! (Rで再スタート)" : "");
+
+    requestAnimationFrame(tick);
+  }
+
+  function draw(){
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    ctx.clearRect(0,0,w,h);
+
+    // background gradient
+    const g = ctx.createLinearGradient(0,0,0,h);
+    g.addColorStop(0, "#09102a");
+    g.addColorStop(1, "#0b1020");
+    ctx.fillStyle = g;
+    ctx.fillRect(0,0,w,h);
+
+    ctx.save();
+    ctx.translate(-camX, -camY);
+
+    // parallax dots
+    ctx.globalAlpha = 0.35;
+    ctx.fillStyle = "#cfe1ff";
+    for (let i=0;i<140;i++){
+      const x = (i*97)%world.w;
+      const y = (i*53)%world.h;
+      const px = x*0.25 + camX*0.08;
+      const py = y*0.25 + camY*0.05;
+      ctx.fillRect(px, py, 2, 2);
+    }
+    ctx.globalAlpha = 1;
+
+    // solids
+    for (const s of solids){
+      ctx.fillStyle = "rgba(255,255,255,0.10)";
+      ctx.fillRect(s.x, s.y, s.w, s.h);
+      ctx.strokeStyle = "rgba(255,255,255,0.18)";
+      ctx.strokeRect(s.x+0.5, s.y+0.5, s.w-1, s.h-1);
+    }
+
+    // moving platforms
+    for (const mp of movingPlatforms){
+      const s = mp.r;
+      ctx.fillStyle = "rgba(120,220,255,0.18)";
+      ctx.fillRect(s.x, s.y, s.w, s.h);
+      ctx.strokeStyle = "rgba(120,220,255,0.30)";
+      ctx.strokeRect(s.x+0.5, s.y+0.5, s.w-1, s.h-1);
+    }
+
+    // spikes
+    for (const sp of spikes){
+      ctx.fillStyle = "rgba(255,90,90,0.20)";
+      ctx.fillRect(sp.x, sp.y, sp.w, sp.h);
+      // draw triangles
+      ctx.fillStyle = "rgba(255,90,90,0.9)";
+      const n = Math.floor(sp.w / 12);
+      for (let i=0;i<n;i++){
+        const x0 = sp.x + i*12;
+        ctx.beginPath();
+        ctx.moveTo(x0, sp.y + sp.h);
+        ctx.lineTo(x0+6, sp.y);
+        ctx.lineTo(x0+12, sp.y + sp.h);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+
+    // checkpoints
+    for (const c of checkpoints){
+      ctx.fillStyle = c.hit ? "rgba(120,255,160,0.9)" : "rgba(255,255,255,0.35)";
+      ctx.fillRect(c.r.x, c.r.y, c.r.w, c.r.h);
+      ctx.fillStyle = "rgba(0,0,0,0.35)";
+      ctx.fillRect(c.r.x+4, c.r.y+8, c.r.w-8, 10);
+    }
+
+    // goal
+    const goal = world.goal;
+    ctx.fillStyle = "rgba(255,220,120,0.25)";
+    ctx.fillRect(goal.x, goal.y, goal.w, goal.h);
+    ctx.strokeStyle = "rgba(255,220,120,0.55)";
+    ctx.strokeRect(goal.x+0.5, goal.y+0.5, goal.w-1, goal.h-1);
+    ctx.fillStyle = "rgba(255,220,120,0.95)";
+    ctx.fillText("GOAL", goal.x+16, goal.y+20);
+
+    // player
+    ctx.fillStyle = "rgba(200,230,255,0.95)";
+    ctx.fillRect(player.x, player.y, player.w, player.h);
+    ctx.fillStyle = "rgba(0,0,0,0.35)";
+    ctx.fillRect(player.x+6, player.y+10, player.w-12, 8); // visor
+
+    // bounds markers
+    ctx.globalAlpha = 0.15;
+    ctx.strokeStyle = "#ffffff";
+    ctx.strokeRect(0.5,0.5,world.w-1,world.h-1);
+    ctx.globalAlpha = 1;
+
+    ctx.restore();
+
+    // overlay instructions on start / finish
+    if (!finished){
+      // subtle
+    } else {
+      ctx.fillStyle = "rgba(0,0,0,0.35)";
+      ctx.fillRect(14, 14, 380, 74);
+      ctx.fillStyle = "#e8eefc";
+      ctx.font = "16px system-ui";
+      ctx.fillText(`CLEAR!  Time: ${finishTime.toFixed(2)}s`, 26, 44);
+      ctx.font = "13px system-ui";
+      ctx.fillText("Rでリスタート。さらに難しくしたいなら言って！", 26, 66);
+    }
+  }
+
+  reset(true);
+  requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>
